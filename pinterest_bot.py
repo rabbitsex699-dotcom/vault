@@ -263,6 +263,7 @@ async def check_boards():
             # Oldest first so the channel reads in the order they were pinned.
             for pin in reversed([p for p in pins if p["id"] not in seen]):
                 await handle_pin(session, guild_id, rss_url, channel_id, pin)
+                await asyncio.sleep(1)
 
 
 @check_boards.before_loop
@@ -348,15 +349,13 @@ async def addboard(
     db.execute(
         "INSERT OR REPLACE INTO boards VALUES (?,?,?)", (gid, rss, channel.id)
     )
-    # Pins already on the board are marked as seen so only new pins get posted.
-    db.executemany(
-        "INSERT OR IGNORE INTO seen VALUES (?,?,?)",
-        [(gid, rss, p["id"]) for p in pins],
-    )
+    # Existing pins are left unseen, so the next poll posts them oldest first,
+    # followed by new pins as they're added.
     db.commit()
     await interaction.followup.send(
-        f"Watching {rss}\nNew pins will post in {channel.mention} "
-        f"({len(pins)} existing pins skipped)."
+        f"Watching {rss}\n"
+        f"Posting the {len(pins)} existing pins in {channel.mention} within a minute "
+        f"(oldest first), then new pins as they're added."
     )
 
 
