@@ -50,7 +50,7 @@ IMG_RE = re.compile(r'<img[^>]+src="([^"]+)"')
 
 # ---------------------------------------------------------------- database
 
-db = sqlite3.connect("vault.db")
+db = sqlite3.connect(os.environ.get("DB_PATH", "vault.db"))
 db.executescript(
     """
 CREATE TABLE IF NOT EXISTS boards(
@@ -73,12 +73,31 @@ db.commit()
 # ----------------------------------------------------------------- helpers
 
 
-def to_rss(url: str) -> str | None:
-    """Turn a board URL into its RSS URL. Returns None if it isn't Pinterest."""
-    url = url.strip().split("?")[0].rstrip("/")
+async def to_rss(url: str) -> str | None:
+    """Turn a board link into its RSS URL. Returns None if it isn't Pinterest.
+
+    Accepts full links, links without https://, and pin.it short links
+    (the kind the Pinterest app's Share button gives you).
+    """
+    url = url.strip()
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
     host = urlparse(url).hostname or ""
+
+    if host == "pin.it" or host.endswith(".pin.it"):
+        try:
+            async with aiohttp.ClientSession(headers=HEADERS) as session:
+                async with session.get(
+                    url, allow_redirects=True, timeout=aiohttp.ClientTimeout(total=15)
+                ) as resp:
+                    url = str(resp.url)
+        except Exception:
+            return None
+        host = urlparse(url).hostname or ""
+
     if not re.search(r"(^|\.)pinterest\.", host):
         return None
+    url = url.split("?")[0].rstrip("/")
     return url if url.endswith(".rss") else url + ".rss"
 
 
@@ -303,7 +322,7 @@ async def addboard(
     channel: discord.TextChannel | None = None,
 ):
     await interaction.response.defer(ephemeral=True)
-    rss = to_rss(url)
+    rss = await to_rss(url)
     if rss is None:
         await interaction.followup.send("That doesn't look like a Pinterest link.")
         return
@@ -347,7 +366,7 @@ async def addboard(
 @app_commands.guild_only()
 @app_commands.default_permissions(manage_guild=True)
 async def removeboard(interaction: discord.Interaction, url: str):
-    rss = to_rss(url) or url
+    rss = await to_rss(url) or url
     cur = db.execute(
         "DELETE FROM boards WHERE guild_id=? AND rss_url=?",
         (interaction.guild_id, rss),
@@ -373,7 +392,7 @@ async def setchannel(
         )
         return
 
-    rss = to_rss(url) or url
+    rss = await to_rss(url) or url
     cur = db.execute(
         "UPDATE boards SET channel_id=? WHERE guild_id=? AND rss_url=?",
         (channel.id, interaction.guild_id, rss),
