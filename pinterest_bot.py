@@ -7,6 +7,7 @@ Setup:
 
 Environment variable:
     DISCORD_TOKEN   your bot token
+    PINTEREST_TOKEN (optional) Pinterest API token, needed for /addapiboard
 
 Invite the bot with the "bot" and "applications.commands" scopes and the
 Send Messages, Attach Files and Add Reactions permissions.
@@ -17,6 +18,7 @@ Slash commands (admin ones need Manage Server):
     /setchannel <url> <channel>   change where a board posts
     /setpingrole [role]           role to ping every 100 pfps
     /send [channel]               post 31 random pfps
+    /addapiboard <board> [channel]  import a whole board of yours via the Pinterest API
     /listboards                   show watched boards
     /top                          most-liked pfps this week
 """
@@ -40,6 +42,7 @@ from discord.ext import tasks
 from PIL import Image
 
 TOKEN = os.environ["DISCORD_TOKEN"]
+PINTEREST_TOKEN = os.environ.get("PINTEREST_TOKEN")  # optional
 
 POLL_SECONDS = 60                  # how often to check every board
 DUPE_DISTANCE = 5                  # 0 = identical only; higher = looser matching
@@ -48,6 +51,8 @@ MAX_IMAGE_BYTES = 8 * 1024 * 1024  # Discord's upload limit on most servers
 MAX_SET_BYTES = 8 * 1024 * 1024    # total upload size per message
 MILESTONE = 100                    # announce/ping every this many pfps
 SEND_COUNT = 31                    # how many pfps /send posts each time
+API_POLL_SECONDS = 300             # how often API boards are checked for new pins
+API_IMPORT_PAGES = 20              # pages of 250 pins read when importing a board
 LIKE_EMOJI = "\u2764"              # the heart the bot adds to every post
 
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; PfpVaultBot/1.0)"}
@@ -59,7 +64,7 @@ db = sqlite3.connect(os.environ.get("DB_PATH", "vault.db"))
 db.executescript(
     """
 CREATE TABLE IF NOT EXISTS boards(
-    guild_id INTEGER, rss_url TEXT, channel_id INTEGER,
+    guild_id INTEGER, rss_url TEXT, channel_id INTEGER, label TEXT,
     PRIMARY KEY (guild_id, rss_url));
 CREATE TABLE IF NOT EXISTS seen(
     guild_id INTEGER, rss_url TEXT, pin_id TEXT,
@@ -82,6 +87,10 @@ except sqlite3.OperationalError:
     pass
 try:
     db.execute("ALTER TABLE library ADD COLUMN sent INTEGER DEFAULT 0")
+except sqlite3.OperationalError:
+    pass
+try:
+    db.execute("ALTER TABLE boards ADD COLUMN label TEXT")
 except sqlite3.OperationalError:
     pass
 db.commit()
@@ -118,7 +127,9 @@ async def to_rss(url: str) -> str | None:
 
 
 async def fetch_pins(session: aiohttp.ClientSession, url: str) -> list[dict]:
-    """Return pins from a board's RSS feed, newest first."""
+    """Return pins from a board's RSS feed (or the API), newest first."""
+    if url.startswith("api:"):
+        return await fetch_api_pins(session, url[4:])
     async with session.get(url, timeout=aiohttp.ClientTimeout(total=20)) as resp:
         resp.raise_for_status()
         text = await resp.text()
@@ -132,6 +143,82 @@ async def fetch_pins(session: aiohttp.ClientSession, url: str) -> list[dict]:
         image = re.sub(r"/\d+x/", "/736x/", match.group(1)) if match else None
         pins.append({"id": guid, "link": link, "image": image})
     return pins
+
+
+# ------------------------------------------------- Pinterest API (optional)
+
+API_BASE = "https://api.pinterest.com/v5"
+last_polled: dict[str, float] = {}
+_boards_cache = {"at": 0.0, "boards": []}
+
+
+class PinterestAuthError(Exception):
+    """The token was rejected (expired, revoked, or no access to the board)."""
+
+
+async def api_get(session, path, params=None):
+    if not PINTEREST_TOKEN:
+        raise RuntimeError("PINTEREST_TOKEN is not set")
+    async with session.get(
+        API_BASE + path,
+        params=params,
+        headers={"Authorization": f"Bearer {PINTEREST_TOKEN}"},
+        timeout=aiohttp.ClientTimeout(total=30),
+    ) as resp:
+        if resp.status in (401, 403):
+            raise PinterestAuthError(f"Pinterest returned {resp.status}")
+        resp.raise_for_status()
+        return await resp.json()
+
+
+def best_image(pin: dict) -> str | None:
+    images = (pin.get("media") or {}).get("images") or {}
+    for key in ("1200x", "600x", "400x300", "150x150"):
+        if key in images:
+            return images[key]["url"]
+    for value in images.values():
+        return value.get("url")
+    return None
+
+
+async def fetch_api_pins(session, board_id: str, max_pages: int = 1) -> list[dict]:
+    """Read pins from a board through the API. One page (250) by default."""
+    pins, bookmark = [], None
+    for _ in range(max_pages):
+        params = {"page_size": 250}
+        if bookmark:
+            params["bookmark"] = bookmark
+        data = await api_get(session, f"/boards/{board_id}/pins", params)
+        for p in data.get("items", []):
+            pins.append(
+                {
+                    "id": p["id"],
+                    "link": f"https://www.pinterest.com/pin/{p['id']}/",
+                    "image": best_image(p),
+                }
+            )
+        bookmark = data.get("bookmark")
+        if not bookmark:
+            break
+    return pins
+
+
+async def list_api_boards(session) -> list[tuple[str, str]]:
+    """Return [(board_id, name)] for the token's account (cached 5 minutes)."""
+    if _boards_cache["boards"] and time.time() - _boards_cache["at"] < 300:
+        return _boards_cache["boards"]
+    boards, bookmark = [], None
+    while True:
+        params = {"page_size": 250}
+        if bookmark:
+            params["bookmark"] = bookmark
+        data = await api_get(session, "/boards", params)
+        boards += [(b["id"], b["name"]) for b in data.get("items", [])]
+        bookmark = data.get("bookmark")
+        if not bookmark:
+            break
+    _boards_cache.update(at=time.time(), boards=boards)
+    return boards
 
 
 async def download(session: aiohttp.ClientSession, url: str) -> bytes | None:
@@ -333,6 +420,11 @@ async def check_boards():
     ).fetchall()
     async with aiohttp.ClientSession(headers=HEADERS) as session:
         for guild_id, rss_url, channel_id in boards:
+            if rss_url.startswith("api:"):
+                # Keep API calls modest: check these boards less often.
+                if time.time() - last_polled.get(rss_url, 0) < API_POLL_SECONDS:
+                    continue
+                last_polled[rss_url] = time.time()
             try:
                 pins = await fetch_pins(session, rss_url)
             except Exception as e:
@@ -411,12 +503,12 @@ async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
 
 async def board_autocomplete(interaction: discord.Interaction, current: str):
     rows = db.execute(
-        "SELECT rss_url FROM boards WHERE guild_id=?", (interaction.guild_id,)
+        "SELECT rss_url, label FROM boards WHERE guild_id=?", (interaction.guild_id,)
     ).fetchall()
     return [
-        app_commands.Choice(name=r[0], value=r[0])
-        for r in rows
-        if len(r[0]) <= 100 and current.lower() in r[0].lower()
+        app_commands.Choice(name=(label or url)[:100], value=url)
+        for url, label in rows
+        if len(url) <= 100 and current.lower() in (label or url).lower()
     ][:25]
 
 
@@ -457,7 +549,8 @@ async def addboard(
 
     gid = interaction.guild_id
     db.execute(
-        "INSERT OR REPLACE INTO boards VALUES (?,?,?)", (gid, rss, channel.id)
+        "INSERT OR REPLACE INTO boards (guild_id, rss_url, channel_id) VALUES (?,?,?)",
+        (gid, rss, channel.id),
     )
     # Forget which pins were seen for this board so the next poll posts the
     # existing ones oldest first. Pins already posted are skipped by the
@@ -539,11 +632,94 @@ async def setpingrole(
     await interaction.response.send_message(msg, ephemeral=True)
 
 
+async def api_board_autocomplete(interaction: discord.Interaction, current: str):
+    if not PINTEREST_TOKEN:
+        return []
+    try:
+        async with aiohttp.ClientSession(headers=HEADERS) as session:
+            boards = await list_api_boards(session)
+    except Exception:
+        return []
+    return [
+        app_commands.Choice(name=name[:100], value=board_id)
+        for board_id, name in boards
+        if current.lower() in name.lower()
+    ][:25]
+
+
+@client.tree.command(
+    name="addapiboard",
+    description="Import a whole board of yours through the Pinterest API",
+)
+@app_commands.describe(
+    board="One of your Pinterest boards",
+    channel="Where new pins post (defaults to this channel)",
+)
+@app_commands.autocomplete(board=api_board_autocomplete)
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_guild=True)
+async def addapiboard(
+    interaction: discord.Interaction,
+    board: str,
+    channel: discord.TextChannel | None = None,
+):
+    await interaction.response.defer(ephemeral=True)
+    if not PINTEREST_TOKEN:
+        await interaction.followup.send(
+            "PINTEREST_TOKEN isn't set. Add it as a variable on your host and redeploy."
+        )
+        return
+
+    channel = channel or interaction.channel
+    perms = channel.permissions_for(interaction.guild.me)
+    if not (perms.send_messages and perms.attach_files and perms.add_reactions):
+        await interaction.followup.send(
+            f"I need Send Messages, Attach Files and Add Reactions in {channel.mention}."
+        )
+        return
+
+    try:
+        async with aiohttp.ClientSession(headers=HEADERS) as session:
+            names = dict(await list_api_boards(session))
+            pins = await fetch_api_pins(session, board, max_pages=API_IMPORT_PAGES)
+    except PinterestAuthError:
+        await interaction.followup.send(
+            "Pinterest rejected the token. It may have expired, or it can't see that "
+            "board. Generate a new token and update PINTEREST_TOKEN."
+        )
+        return
+    except Exception as e:
+        print(f"API import failed: {e!r}")
+        await interaction.followup.send("I couldn't read that board through the API.")
+        return
+
+    gid = interaction.guild_id
+    url = f"api:{board}"
+    label = names.get(board, board)
+    db.execute(
+        "INSERT OR REPLACE INTO boards (guild_id, rss_url, channel_id, label)"
+        " VALUES (?,?,?,?)",
+        (gid, url, channel.id, label),
+    )
+    # The whole board goes into the library for /send. Existing pins are marked
+    # as seen so only pins added later get posted automatically.
+    save_to_library(gid, pins)
+    db.executemany(
+        "INSERT OR IGNORE INTO seen VALUES (?,?,?)",
+        [(gid, url, p["id"]) for p in pins],
+    )
+    db.commit()
+    await interaction.followup.send(
+        f"Imported {len(pins)} pins from \"{label}\". Use /send to post {SEND_COUNT} "
+        f"at a time. New pins will post in {channel.mention} automatically."
+    )
+
+
 @client.tree.command(name="listboards", description="Show the boards being watched")
 @app_commands.guild_only()
 async def listboards(interaction: discord.Interaction):
     rows = db.execute(
-        "SELECT rss_url, channel_id FROM boards WHERE guild_id=?",
+        "SELECT rss_url, channel_id, label FROM boards WHERE guild_id=?",
         (interaction.guild_id,),
     ).fetchall()
     if not rows:
@@ -551,7 +727,7 @@ async def listboards(interaction: discord.Interaction):
             "No boards yet. Add one with /addboard.", ephemeral=True
         )
         return
-    lines = [f"{url} -> <#{cid}>" for url, cid in rows]
+    lines = [f"{label or url} -> <#{cid}>" for url, cid, label in rows]
     await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
 
