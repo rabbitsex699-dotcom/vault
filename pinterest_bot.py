@@ -1,6 +1,6 @@
 """
 PFP vault bot: watches public Pinterest boards and posts new pins as
-image-only messages, skipping duplicates.
+image-only sets (several images per message), skipping duplicates.
 
 Setup:
     pip install discord.py aiohttp Pillow imagehash
@@ -16,6 +16,7 @@ Slash commands (admin ones need Manage Server):
     /removeboard <url>            stop watching a board
     /setchannel <url> <channel>   change where a board posts
     /setpingrole [role]           role to ping every 100 pfps
+    /send [channel]               post 31 random pfps
     /listboards                   show watched boards
     /top                          most-liked pfps this week
 """
@@ -24,6 +25,7 @@ import asyncio
 import html
 import io
 import os
+import random
 import re
 import sqlite3
 import time
@@ -41,8 +43,11 @@ TOKEN = os.environ["DISCORD_TOKEN"]
 
 POLL_SECONDS = 60                  # how often to check every board
 DUPE_DISTANCE = 5                  # 0 = identical only; higher = looser matching
+SET_SIZE = 10                      # images per message (Discord's max is 10)
 MAX_IMAGE_BYTES = 8 * 1024 * 1024  # Discord's upload limit on most servers
+MAX_SET_BYTES = 8 * 1024 * 1024    # total upload size per message
 MILESTONE = 100                    # announce/ping every this many pfps
+SEND_COUNT = 31                    # how many pfps /send posts each time
 LIKE_EMOJI = "\u2764"              # the heart the bot adds to every post
 
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; PfpVaultBot/1.0)"}
@@ -61,6 +66,9 @@ CREATE TABLE IF NOT EXISTS seen(
     PRIMARY KEY (guild_id, rss_url, pin_id));
 CREATE TABLE IF NOT EXISTS hashes(
     guild_id INTEGER, phash TEXT, pin_link TEXT);
+CREATE TABLE IF NOT EXISTS library(
+    guild_id INTEGER, pin_link TEXT, image_url TEXT, sent INTEGER DEFAULT 0,
+    PRIMARY KEY (guild_id, pin_link));
 CREATE TABLE IF NOT EXISTS guild_settings(
     guild_id INTEGER PRIMARY KEY, ping_role_id INTEGER);
 CREATE TABLE IF NOT EXISTS posts(
@@ -68,6 +76,14 @@ CREATE TABLE IF NOT EXISTS posts(
     pin_link TEXT, posted_at INTEGER, likes INTEGER DEFAULT 0);
 """
 )
+try:  # older databases don't have this column yet
+    db.execute("ALTER TABLE posts ADD COLUMN pfps INTEGER DEFAULT 1")
+except sqlite3.OperationalError:
+    pass
+try:
+    db.execute("ALTER TABLE library ADD COLUMN sent INTEGER DEFAULT 0")
+except sqlite3.OperationalError:
+    pass
 db.commit()
 
 # ----------------------------------------------------------------- helpers
@@ -171,7 +187,13 @@ client = VaultClient()
 # ----------------------------------------------------------------- polling
 
 
-async def handle_pin(session, guild_id, rss_url, channel_id, pin):
+async def prepare_pin(session, guild_id, rss_url, pin, batch_hashes):
+    """Download and vet one pin.
+
+    Returns a dict with the image data if it should be posted, or None if it
+    was skipped (no image, duplicate) or should be retried on the next poll.
+    """
+
     def mark_seen():
         db.execute(
             "INSERT OR IGNORE INTO seen VALUES (?,?,?)",
@@ -181,55 +203,117 @@ async def handle_pin(session, guild_id, rss_url, channel_id, pin):
 
     if not pin["image"]:
         mark_seen()
-        return
+        return None
 
     data = await download(session, pin["image"])
     if data is None:
-        return  # try again on the next poll
+        print(f"Download failed, will retry: {pin['image']}")
+        return None
 
     h = await asyncio.to_thread(compute_hash, data)
-    if h and find_dupe(guild_id, h):
-        print(f"Skipped duplicate: {pin['link']}")
-        mark_seen()
-        return
+    if h:
+        dupe = find_dupe(guild_id, h)
+        if dupe is None:
+            # Also compare against other pins in this same batch.
+            n = int(h, 16)
+            for other, link in batch_hashes:
+                if bin(n ^ int(other, 16)).count("1") <= DUPE_DISTANCE:
+                    dupe = link
+                    break
+        if dupe:
+            print(f"Skipped duplicate: {pin['link']} looks like {dupe}")
+            mark_seen()
+            return None
+        batch_hashes.append((h, pin["link"]))
 
+    return {"pin": pin, "data": data, "hash": h}
+
+
+def save_to_library(guild_id: int, pins: list[dict]) -> None:
+    """Remember every pin seen so /send can pick from them later."""
+    db.executemany(
+        "INSERT OR IGNORE INTO library (guild_id, pin_link, image_url) VALUES (?,?,?)",
+        [(guild_id, p["link"], p["image"]) for p in pins if p["image"] and p["link"]],
+    )
+    db.commit()
+
+
+def chunk_items(items):
+    """Split prepared pins into sets of up to SET_SIZE images (and under the
+    upload size limit)."""
+    sets, current, size = [], [], 0
+    for item in items:
+        n = len(item["data"])
+        if current and (len(current) >= SET_SIZE or size + n > MAX_SET_BYTES):
+            sets.append(current)
+            current, size = [], 0
+        current.append(item)
+        size += n
+    if current:
+        sets.append(current)
+    return sets
+
+
+async def resolve_channel(channel_id):
     channel = client.get_channel(channel_id)
     if channel is None:
         try:
             channel = await client.fetch_channel(channel_id)
         except discord.HTTPException as e:
             print(f"Can't reach channel {channel_id}: {e}")
-            return
+            return None
+    return channel
 
-    ext = pin["image"].split("?")[0].rsplit(".", 1)[-1][:4] or "jpg"
-    try:
-        msg = await channel.send(
-            file=discord.File(io.BytesIO(data), filename=f"pfp.{ext}")
+
+async def post_set(channel, guild_id, rss_url, items, record=True):
+    """Post one set of images as a single message."""
+    files = []
+    for i, item in enumerate(items, start=1):
+        ext = item["pin"]["image"].split("?")[0].rsplit(".", 1)[-1][:4] or "jpg"
+        files.append(
+            discord.File(io.BytesIO(item["data"]), filename=f"pfp{i}.{ext}")
         )
+
+    try:
+        msg = await channel.send(files=files)
     except discord.HTTPException as e:
-        print(f"Failed to post {pin['link']}: {e}")
-        return
+        print(f"Failed to post set: {e}")
+        return False
 
     try:
         await msg.add_reaction(LIKE_EMOJI)
     except discord.HTTPException:
         pass
 
-    if h:
+    for item in items if record else []:
+        if item["hash"]:
+            db.execute(
+                "INSERT INTO hashes VALUES (?,?,?)",
+                (guild_id, item["hash"], item["pin"]["link"]),
+            )
         db.execute(
-            "INSERT INTO hashes VALUES (?,?,?)", (guild_id, h, pin["link"])
+            "INSERT OR IGNORE INTO seen VALUES (?,?,?)",
+            (guild_id, rss_url, item["pin"]["id"]),
         )
     db.execute(
-        "INSERT INTO posts (message_id, guild_id, channel_id, pin_link, posted_at)"
-        " VALUES (?,?,?,?,?)",
-        (msg.id, guild_id, channel_id, pin["link"], int(time.time())),
+        "INSERT INTO posts (message_id, guild_id, channel_id, pin_link, posted_at, pfps)"
+        " VALUES (?,?,?,?,?,?)",
+        (
+            msg.id,
+            guild_id,
+            channel.id,
+            " ".join(i["pin"]["link"] for i in items),
+            int(time.time()),
+            len(items),
+        ),
     )
-    mark_seen()
+    db.commit()
 
+    # Ping when this set carries the total past a multiple of MILESTONE.
     total = db.execute(
-        "SELECT COUNT(*) FROM posts WHERE guild_id=?", (guild_id,)
+        "SELECT COALESCE(SUM(pfps), 0) FROM posts WHERE guild_id=?", (guild_id,)
     ).fetchone()[0]
-    if total % MILESTONE == 0:
+    if total // MILESTONE > (total - len(items)) // MILESTONE:
         row = db.execute(
             "SELECT ping_role_id FROM guild_settings WHERE guild_id=?", (guild_id,)
         ).fetchone()
@@ -238,6 +322,8 @@ async def handle_pin(session, guild_id, rss_url, channel_id, pin):
                 await channel.send(f"<@&{row[0]}>")
             except discord.HTTPException as e:
                 print(f"Failed to post milestone ping: {e}")
+
+    return True
 
 
 @tasks.loop(seconds=POLL_SECONDS)
@@ -260,9 +346,33 @@ async def check_boards():
                     (guild_id, rss_url),
                 )
             }
+            save_to_library(guild_id, pins)
             # Oldest first so the channel reads in the order they were pinned.
-            for pin in reversed([p for p in pins if p["id"] not in seen]):
-                await handle_pin(session, guild_id, rss_url, channel_id, pin)
+            new_pins = list(reversed([p for p in pins if p["id"] not in seen]))
+            if not new_pins:
+                continue
+
+            channel = await resolve_channel(channel_id)
+            if channel is None:
+                continue
+
+            items, batch_hashes = [], []
+            for pin in new_pins:
+                try:
+                    item = await prepare_pin(
+                        session, guild_id, rss_url, pin, batch_hashes
+                    )
+                except Exception as e:
+                    print(f"Error preparing {pin['link']}: {e!r}")
+                    continue
+                if item:
+                    items.append(item)
+
+            for group in chunk_items(items):
+                try:
+                    await post_set(channel, guild_id, rss_url, group)
+                except Exception as e:
+                    print(f"Error posting set: {e!r}")
                 await asyncio.sleep(1)
 
 
@@ -349,8 +459,10 @@ async def addboard(
     db.execute(
         "INSERT OR REPLACE INTO boards VALUES (?,?,?)", (gid, rss, channel.id)
     )
-    # Existing pins are left unseen, so the next poll posts them oldest first,
-    # followed by new pins as they're added.
+    # Forget which pins were seen for this board so the next poll posts the
+    # existing ones oldest first. Pins already posted are skipped by the
+    # duplicate check, so re-adding a board won't repost them.
+    db.execute("DELETE FROM seen WHERE guild_id=? AND rss_url=?", (gid, rss))
     db.commit()
     await interaction.followup.send(
         f"Watching {rss}\n"
@@ -443,6 +555,107 @@ async def listboards(interaction: discord.Interaction):
     await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
 
+@client.tree.command(
+    name="send", description=f"Post {SEND_COUNT} random pfps from the vault"
+)
+@app_commands.describe(channel="Where to post (defaults to this channel)")
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_guild=True)
+async def send(
+    interaction: discord.Interaction, channel: discord.TextChannel | None = None
+):
+    await interaction.response.defer(ephemeral=True)
+    channel = channel or interaction.channel
+    perms = channel.permissions_for(interaction.guild.me)
+    if not (perms.send_messages and perms.attach_files and perms.add_reactions):
+        await interaction.followup.send(
+            f"I need Send Messages, Attach Files and Add Reactions in {channel.mention}."
+        )
+        return
+
+    gid = interaction.guild_id
+    boards = db.execute(
+        "SELECT rss_url FROM boards WHERE guild_id=?", (gid,)
+    ).fetchall()
+    if not boards:
+        await interaction.followup.send("No boards yet. Add one with /addboard.")
+        return
+
+    async with aiohttp.ClientSession(headers=HEADERS) as session:
+        # Refresh the saved pins from each board's current feed first.
+        for (rss_url,) in boards:
+            try:
+                save_to_library(gid, await fetch_pins(session, rss_url))
+            except Exception as e:
+                print(f"Feed fetch failed for {rss_url}: {e}")
+
+        rows = db.execute(
+            "SELECT pin_link, image_url FROM library WHERE guild_id=? AND sent=0",
+            (gid,),
+        ).fetchall()
+        started_over = False
+        if not rows:
+            # Everything saved has been sent already, so begin a new round.
+            db.execute("UPDATE library SET sent=0 WHERE guild_id=?", (gid,))
+            db.commit()
+            rows = db.execute(
+                "SELECT pin_link, image_url FROM library WHERE guild_id=?", (gid,)
+            ).fetchall()
+            started_over = True
+        random.shuffle(rows)
+
+        items, batch_hashes = [], []
+        for link, image_url in rows:
+            if len(items) >= SEND_COUNT:
+                break
+            data = await download(session, image_url)
+            if data is None:
+                continue
+            h = await asyncio.to_thread(compute_hash, data)
+            if h:
+                n = int(h, 16)
+                if any(
+                    bin(n ^ int(o, 16)).count("1") <= DUPE_DISTANCE
+                    for o, _ in batch_hashes
+                ):
+                    continue  # too similar to one already picked
+                batch_hashes.append((h, link))
+            items.append(
+                {
+                    "pin": {"id": link, "link": link, "image": image_url},
+                    "data": data,
+                    "hash": h,
+                }
+            )
+
+    if not items:
+        await interaction.followup.send(
+            "I don't have any pins saved yet. Make sure a board is added and public."
+        )
+        return
+
+    sent = 0
+    for group in chunk_items(items):
+        if await post_set(channel, gid, None, group, record=False):
+            sent += len(group)
+            db.executemany(
+                "UPDATE library SET sent=1 WHERE guild_id=? AND pin_link=?",
+                [(gid, i["pin"]["link"]) for i in group],
+            )
+            db.commit()
+        await asyncio.sleep(1)
+
+    note = ""
+    if started_over:
+        note += " You'd been through every saved pin, so this starts a new round."
+    if sent < SEND_COUNT:
+        note += (
+            " That was the last of the unsent pins. The next /send starts a new round,"
+            " and new pins join the pool as they're added."
+        )
+    await interaction.followup.send(f"Sent {sent} random pfps to {channel.mention}.{note}")
+
+
 @client.tree.command(name="top", description="Most-liked pfps this week")
 @app_commands.guild_only()
 async def top(interaction: discord.Interaction):
@@ -464,8 +677,10 @@ async def top(interaction: discord.Interaction):
             continue  # post was deleted
         if not msg.attachments:
             continue
+        n = len(msg.attachments)
+        note = f" \u00b7 set of {n}" if n > 1 else ""
         embed = discord.Embed(
-            description=f"#{rank} \u00b7 {likes} \u2764 \u00b7 [Jump to post]({msg.jump_url})",
+            description=f"#{rank} \u00b7 {likes} \u2764{note} \u00b7 [Jump to post]({msg.jump_url})",
             color=0xE60023,
         )
         embed.set_image(url=msg.attachments[0].url)
